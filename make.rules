@@ -8,7 +8,8 @@ OBJS = $(PRE)vasm.o $(PRE)atom.o $(PRE)expr.o $(PRE)symtab.o $(PRE)symbol.o \
        $(PRE)error.o $(PRE)parse.o $(PRE)reloc.o $(PRE)hugeint.o \
        $(PRE)cond.o $(PRE)listing.o $(PRE)source.o \
        $(PRE)supp.o $(PRE)dwarf.o $(PRE)osdep.o \
-       $(PRE)cpu.o $(PRE)syntax.o \
+       $(PRE)cpu.o $(if $(wildcard cpus/$(CPU)/bundle.c),$(PRE)bundle.o,) \
+       $(PRE)syntax.o \
        $(PRE)output_test.o $(PRE)output_elf.o $(PRE)output_bin.o \
        $(PRE)output_vobj.o $(PRE)output_hunk.o $(PRE)output_aout.o \
        $(PRE)output_tos.o $(PRE)output_xfile.o $(PRE)output_srec.o \
@@ -141,6 +142,9 @@ $(PRE)output_aof.o: output_aof.c output_aof.h vasm.h symbol.h supp.h atom.h cpus
 
 $(PRE)cpu.o: cpus/$(CPU)/cpu.c cpus/$(CPU)/cpu.h syntax/$(SYNTAX)/syntax.h vasm.h symbol.h expr.h error.h supp.h reloc.h hugeint.h tfloat.h parse.h atom.h
 	$(CC) $(INCLUDES) $(CFLAGS) cpus/$(CPU)/cpu.c $(CCOUT)$(PRE)cpu.o
+
+$(PRE)bundle.o: cpus/$(CPU)/bundle.c cpus/$(CPU)/bundle.h cpus/$(CPU)/cpu.h vasm.h symbol.h expr.h supp.h reloc.h atom.h
+	$(CC) $(INCLUDES) $(CFLAGS) cpus/$(CPU)/bundle.c $(CCOUT)$(PRE)bundle.o
 
 $(PRE)syntax.o: syntax/$(SYNTAX)/syntax.c syntax/$(SYNTAX)/syntax.h cpus/$(CPU)/cpu.h vasm.h symbol.h expr.h error.h supp.h parse.h atom.h source.h listing.h
 	$(CC) $(INCLUDES) $(CFLAGS) syntax/$(SYNTAX)/syntax.c $(CCOUT)$(PRE)syntax.o

@@ -1,7 +1,7 @@
 /*
-** opcodes.h  Saffron ISA v0.2 integer instruction set
+** opcodes.h  Saffron ISA 2026.6.2 instruction set
 **
-** Format: "mnemonic", {op0_type, op1_type, op2_type}, {opcode, flags}
+** Format: "mnemonic", {op0_type, op1_type, op2_type [, op3_type]}, {opcode, flags}
 **
 ** Operand order in assembly matches ISA reference:
 **   ALU reg:   MNEM.sz  rd, rs1, rs2
@@ -9,8 +9,10 @@
 **   Load:      LD.sz    rd, [rs1]          or  LD.sz  rd, [rs1 + off]
 **   Store:     ST.sz    [rs1], rs2         or  ST.sz  [rs1 + off], rs2
 **   MOV:       MOV      rd, rs1
-**   LDI:       LDI      rd, #imm24
-**   LDIH:      LDIH     rd, #imm24
+**   LDI:       LDI      rd, #imm24         — zero-extend into [63:0]
+**   LDIH:      LDIH     rd, #imm24         — rd[47:24]=imm, sign-extend bit47→[63:48]
+**   LDIU:      LDIU     rd, #imm24         — zero-extend into [63:0] (unsigned)
+**   LDIUH:     LDIUH    rd, #imm24         — rd[47:24]=imm, rd[63:48] unchanged (unsigned)
 **   CMP:       CMP.sz   rs1, rs2           or  CMP.sz rs1, #imm
 **   Branch:    BEQ      label
 **   JMP:       JMP      label  (PC-relative, slot 0 TARGET field)
@@ -21,6 +23,9 @@
 **   PUSH:      PUSH     rs1
 **   POP:       POP      rd
 **   NOP/HLT/TRAP/FENCE/RFLAGS/WFLAGS
+**   ICFLUSH/DCFLUSH/TLBI/DMASTART/DMAWAIT
+**   IRET/SYSCALL/SYSRET
+**   FLD/FST/FMOVI/FADD/FSUB/FMUL/FDIV/FCMP/FCVTI/FCVTF
 */
 
 /* --- Data Movement --- */
@@ -46,8 +51,14 @@
 /* LDI rd, #imm24       opcode 0x07 */
   "ldi",  {OP_REG, OP_IMM,     0},       {0x07, MF_NOSIZE},
 
-/* LDIH rd, #imm24      opcode 0x08 */
-  "ldih", {OP_REG, OP_IMM,     0},       {0x08, MF_NOSIZE},
+/* LDIH rd, #imm24      opcode 0x08 — rd[47:24]=imm, sign-extend bit47→rd[63:48] */
+  "ldih",  {OP_REG, OP_IMM,    0},       {0x08, MF_NOSIZE},
+
+/* LDIU rd, #imm24      opcode 0x09 — zero-extend imm24 into rd[63:0] */
+  "ldiu",  {OP_REG, OP_IMM,    0},       {0x09, MF_NOSIZE},
+
+/* LDIUH rd, #imm24     opcode 0x0A — rd[47:24]=imm, rd[63:48] unchanged (unsigned) */
+  "ldiuh", {OP_REG, OP_IMM,    0},       {0x0A, MF_NOSIZE},
 
 /* --- Arithmetic --- */
 
@@ -114,12 +125,57 @@
 /* SAR rd, rs1, #imm    opcode 0x2C */
   "sar",  {OP_REG, OP_REG, OP_IMM},      {0x2C, MF_SIZE|MF_IMM_RD},
 
+/* --- Arithmetic 2026.6.2 --- */
+
+/* MULH rd, rs1, rs2    opcode 0x1A — signed high half multiply */
+  "mulh",  {OP_REG, OP_REG, OP_REG},     {0x1A, MF_SIZE},
+/* MULHU rd, rs1, rs2   opcode 0x1B — unsigned high half multiply */
+  "mulhu", {OP_REG, OP_REG, OP_REG},     {0x1B, MF_SIZE},
+/* ADDC rd, rs1, rs2    opcode 0x1C — add with carry (reads CF from FLAGS) */
+  "addc",  {OP_REG, OP_REG, OP_REG},     {0x1C, MF_SIZE},
+/* SUBB rd, rs1, rs2    opcode 0x1D — subtract with borrow (reads CF from FLAGS) */
+  "subb",  {OP_REG, OP_REG, OP_REG},     {0x1D, MF_SIZE},
+/* CLZ rd, rs1          opcode 0x1E — count leading zeros */
+  "clz",   {OP_REG, OP_REG, 0},          {0x1E, MF_SIZE},
+/* CTZ rd, rs1          opcode 0x1F — count trailing zeros */
+  "ctz",   {OP_REG, OP_REG, 0},          {0x1F, MF_SIZE},
+
+/* --- Rotate 2026.6.2 --- */
+
+/* ROL rd, rs1, rs2     opcode 0x2D */
+  "rol",  {OP_REG, OP_REG, OP_REG},      {0x2D, MF_SIZE},
+/* ROL rd, rs1, #imm    opcode 0x2E */
+  "rol",  {OP_REG, OP_REG, OP_IMM},      {0x2E, MF_SIZE|MF_IMM_RD},
+/* ROR rd, rs1, rs2     opcode 0x2F */
+  "ror",  {OP_REG, OP_REG, OP_REG},      {0x2F, MF_SIZE},
+/* ROR rd, rs1, #imm    opcode 0x32 */
+  "ror",  {OP_REG, OP_REG, OP_IMM},      {0x32, MF_SIZE|MF_IMM_RD},
+
 /* --- Comparison --- */
 
 /* CMP rs1, rs2         opcode 0x30 */
   "cmp",  {OP_REG, OP_REG, 0},           {0x30, MF_SIZE},
 /* CMP rs1, #imm        opcode 0x31 */
   "cmp",  {OP_REG, OP_IMM, 0},           {0x31, MF_SIZE},
+
+/* --- Bit operations 2026.6.2 --- */
+
+/* BSWAP rd, rs1        opcode 0x33 — byte-reverse */
+  "bswap", {OP_REG, OP_REG, 0},          {0x33, MF_SIZE},
+/* BT rd, rs1, rs2      opcode 0x34 — bit test: rd = bit; CF = bit */
+  "bt",    {OP_REG, OP_REG, OP_REG},     {0x34, MF_NOSIZE},
+/* BTS rd, rs1, rs2     opcode 0x35 — bit test and set */
+  "bts",   {OP_REG, OP_REG, OP_REG},     {0x35, MF_NOSIZE},
+/* BTR rd, rs1, rs2     opcode 0x36 — bit test and reset */
+  "btr",   {OP_REG, OP_REG, OP_REG},     {0x36, MF_NOSIZE},
+/* BTC rd, rs1, rs2     opcode 0x37 — bit test and complement */
+  "btc",   {OP_REG, OP_REG, OP_REG},     {0x37, MF_NOSIZE},
+/* BMOV rd, rs1, rs2    opcode 0x38 — forward block copy (rs2 bytes from [rs1] to [rd]) */
+  "bmov",  {OP_REG, OP_REG, OP_REG},     {0x38, MF_NOSIZE},
+/* BMOVR rd, rs1, rs2   opcode 0x39 — reverse block copy */
+  "bmovr", {OP_REG, OP_REG, OP_REG},     {0x39, MF_NOSIZE},
+/* CAS rd, rs1, rs2     opcode 0x3A — compare-and-swap (*rs1 cmp rd → swap rs2) */
+  "cas",   {OP_REG, OP_REG, OP_REG},     {0x3A, MF_NOSIZE},
 
 /* --- Branch & Control (Slot 0) --- */
 
@@ -162,10 +218,10 @@
 /* --- Stack --- */
 
 /* PUSH rs1   0x50 */
-  "push", {OP_REG, 0, 0},  {0x50, MF_NOSIZE},
+  "push", {OP_REG, 0, 0},  {0x50, MF_NOSIZE|MF_STACK},
 
 /* POP rd     0x51 */
-  "pop",  {OP_REG, 0, 0},  {0x51, MF_NOSIZE},
+  "pop",  {OP_REG, 0, 0},  {0x51, MF_NOSIZE|MF_STACK},
 
 /* --- System --- */
 
@@ -186,3 +242,73 @@
 
 /* WFLAGS rs1 0x65 */
   "wflags",{OP_REG, 0, 0}, {0x65, MF_NOSIZE},
+
+/* --- Cache / TLB / DMA (2026.6.1) --- */
+
+/* ICFLUSH              opcode 0x66 — invalidate all I-cache entries; ctrl slot singleton */
+  "icflush", {0, 0, 0, 0},                        {0x66, MF_SYS|MF_NOSIZE},
+
+/* ICFLUSH rs1          opcode 0x6E — 2026.6.2: invalidate single I-cache line at [rs1] */
+  "icflush", {OP_REG, 0, 0, 0},                   {0x6E, MF_SYS|MF_NOSIZE},
+
+/* DCFLUSH [rs1], #len  opcode 0x67 — flush data cache (NOP until D-cache added) */
+  "dcflush", {OP_MEM, OP_IMM, 0, 0},              {0x67, MF_NOSIZE},
+
+/* TLBI rs1             opcode 0x68 — TLB invalidate; rs1=ASID (0=global flush) */
+  "tlbi",    {OP_REG, 0, 0, 0},                   {0x68, MF_NOSIZE},
+
+/* DMASTART rd,rs1,rs2,#len  opcode 0x69 — start DMA: rd=channel, rs1=src PA, rs2=dst PA */
+  "dmastart",{OP_REG, OP_REG, OP_REG, OP_IMM},    {0x69, MF_NOSIZE},
+
+/* DMAWAIT rd           opcode 0x6A — block until DMA channel rd idle; ZF=1 on done */
+  "dmawait", {OP_REG, 0, 0, 0},                   {0x6A, MF_NOSIZE},
+
+/* --- System Returns (2026.6.1) --- */
+
+/* IRET                 opcode 0x6B — return from interrupt/exception, restore context */
+  "iret",    {0, 0, 0, 0},                        {0x6B, MF_SYS|MF_CTRL|MF_NOSIZE},
+
+/* SYSCALL #num         opcode 0x6C — synchronous kernel call; num saved in r1 */
+  "syscall", {OP_IMM, 0, 0, 0},                   {0x6C, MF_SYS|MF_CTRL|MF_NOSIZE},
+
+/* SYSRET               opcode 0x6D — return from syscall (same as IRET) */
+  "sysret",  {0, 0, 0, 0},                        {0x6D, MF_SYS|MF_CTRL|MF_NOSIZE},
+
+/* --- Floating-Point (2026.6.1) --- */
+
+/* FLD frd, [rs1]       opcode 0x80 — load 64-bit double into float register */
+  "fld",   {OP_FREG, OP_MEM,     0, 0},           {0x80, MF_NOSIZE|MF_FREG},
+/* FLD frd, [rs1+off]   opcode 0x80 */
+  "fld",   {OP_FREG, OP_MEM_OFF, 0, 0},           {0x80, MF_NOSIZE|MF_FREG},
+
+/* FST [rs1], frs2      opcode 0x81 — store 64-bit double from float register */
+  "fst",   {OP_MEM,     OP_FREG, 0, 0},           {0x81, MF_NOSIZE|MF_FREG},
+/* FST [rs1+off], frs2  opcode 0x81 */
+  "fst",   {OP_MEM_OFF, OP_FREG, 0, 0},           {0x81, MF_NOSIZE|MF_FREG},
+
+/* FMOVI frd, irs1      opcode 0x82 — bit-reinterpret: integer→float (no conversion) */
+  "fmovi", {OP_FREG, OP_REG,  0, 0},              {0x82, MF_NOSIZE|MF_FREG},
+/* FMOVI ird, frs1      opcode 0x82 — bit-reinterpret: float→integer (no conversion) */
+  "fmovi", {OP_REG,  OP_FREG, 0, 0},              {0x82, MF_NOSIZE|MF_FREG},
+
+/* FADD frd, frs1, frs2 opcode 0x83 — IEEE 754 double add */
+  "fadd",  {OP_FREG, OP_FREG, OP_FREG, 0},        {0x83, MF_NOSIZE|MF_FREG},
+/* FSUB frd, frs1, frs2 opcode 0x84 */
+  "fsub",  {OP_FREG, OP_FREG, OP_FREG, 0},        {0x84, MF_NOSIZE|MF_FREG},
+/* FMUL frd, frs1, frs2 opcode 0x85 */
+  "fmul",  {OP_FREG, OP_FREG, OP_FREG, 0},        {0x85, MF_NOSIZE|MF_FREG},
+/* FDIV frd, frs1, frs2 opcode 0x86 */
+  "fdiv",  {OP_FREG, OP_FREG, OP_FREG, 0},        {0x86, MF_NOSIZE|MF_FREG},
+
+/* FCMP frs1, frs2      opcode 0x87 — ZF=1 if equal, SF=1 if frs1<frs2 */
+  "fcmp",  {OP_FREG, OP_FREG, 0, 0},              {0x87, MF_NOSIZE|MF_FREG},
+
+/* FCVTI frd, irs1      opcode 0x88 — frd = (double)(int64_t)irs1 */
+  "fcvti", {OP_FREG, OP_REG,  0, 0},              {0x88, MF_NOSIZE|MF_FREG},
+
+/* FCVTF ird, frs1      opcode 0x89 — ird = (int64_t)frs1, truncate toward zero */
+  "fcvtf", {OP_REG,  OP_FREG, 0, 0},              {0x89, MF_NOSIZE|MF_FREG},
+
+/* PRED rN  — pseudo: sets PRED field of the next bundle's header to rN.
+ * Emits no bytes. If irf[rN]==0 at runtime, the bundle is suppressed (all NOPs). */
+  "pred",  {OP_REG, 0, 0, 0},                     {0x00, MF_PRED|MF_NOSIZE},

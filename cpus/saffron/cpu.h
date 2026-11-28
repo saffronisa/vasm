@@ -1,6 +1,6 @@
 /*
 ** cpu.h saffron cpu-description header-file
-** Saffron ISA v0.2 - VLIW 256-bit bundle architecture
+** Saffron ISA 2026.6.1 - VLIW 256-bit bundle architecture
 ** 4 x 56-bit execution slots + 32-bit bundle header
 */
 
@@ -10,7 +10,7 @@
 #define VASM_CPU_SAFFRON 1
 
 /* maximum number of operands for one mnemonic */
-#define MAX_OPERANDS 3
+#define MAX_OPERANDS 4
 
 /* maximum number of mnemonic-qualifiers per mnemonic */
 #define MAX_QUALIFIERS 1
@@ -79,10 +79,22 @@ enum {
   NUM_OPTYPES
 };
 
+/* RF_SEL field encoding (bits [32:28] of 56-bit slot)
+** Tells the emulator/hardware which register files the operands address.
+*/
+#define RF_INT        0   /* all operands in integer RF (default) */
+#define RF_FRD        1   /* rd/rs1/rs2 all in float RF */
+#define RF_FMOVI_I2F  3   /* rd=float RF, rs1=integer RF (int→float reinterpret) */
+#define RF_FMOVI_F2I  2   /* rd=integer RF, rs1=float RF (float→int reinterpret) */
+#define RF_FCVTI      4   /* rd=float RF, rs1=integer RF (int→float convert) */
+#define RF_FCVTF      5   /* rd=integer RF, rs1=float RF (float→int convert) */
+#define RF_FLD        6   /* rd=float RF, rs1=integer RF (float load; base addr in int RF) */
+#define RF_FST        7   /* rs2=float RF, rs1=integer RF (float store; base addr in int RF) */
+
 /* additional mnemonic data */
 typedef struct {
   uint8_t  opcode;    /* 8-bit ALU/memory opcode */
-  uint8_t  flags;     /* MF_* flags */
+  uint16_t flags;     /* MF_* flags (widened to hold MF_PRED) */
 } mnemonic_extension;
 
 /* mnemonic flags */
@@ -92,6 +104,9 @@ typedef struct {
 #define MF_NOSIZE   (1<<3)  /* no size suffix allowed */
 #define MF_IMM_RD   (1<<4)  /* immediate form: rd, rs1, #imm */
 #define MF_SYS      (1<<5)  /* system instruction (any slot) */
+#define MF_STACK    (1<<6)
+#define MF_FREG     (1<<7)  /* uses float register file; RF_SEL set by encoder */
+#define MF_PRED     (1<<8)  /* synthetic: pred-register annotation; emits no bytes */
 
 /* exported by cpu.c */
 int cpu_available(int);

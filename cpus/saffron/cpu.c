@@ -1,8 +1,8 @@
 /*
-** cpu.c  Saffron ISA v0.2 cpu-description file for vasm
+** cpu.c  Saffron ISA 2026.6.2 cpu-description file for vasm
 **
 ** Saffron is a VLIW architecture with 256-bit instruction bundles:
-**   [  0: 55]  Slot 0  (56-bit, control/ALU)
+**   [  0: 55]  Slot 0  (56-bit, control)
 **   [ 56:111]  Slot 1  (56-bit, ALU/memory)
 **   [112:167]  Slot 2  (56-bit, ALU/memory)
 **   [168:223]  Slot 3  (56-bit, ALU/memory)
@@ -10,7 +10,7 @@
 **
 ** Assembly model: each instruction line assembles to one full 32-byte bundle.
 ** The instruction occupies the appropriate slot (slot 0 for control ops,
-** slot 1 for all other ops). Unused slots are NOP'd and masked via SLOT_EN.
+** other slots for all other ops). Unused slots are NOP'd and masked via SLOT_EN.
 **
 ** Execution slot encoding (56 bits):
 **   [55:48]  OPCODE  (8-bit)
@@ -23,21 +23,15 @@
 **
 ** Control slot (Slot 0) encoding (56 bits):
 **   [55:48] CTRL OPCODE
-**   [47:43] REG (register relative, always IRF)
+**   [47:43] REG (5-bit register relative, always IRF)
 **   [42:32] RESERVED
-**   [31: 0] TARGET  (32-bit PC-relative, or register in [47:43] for reg rel)
-**
-** Old Control slot (Slot 0) encoding (56 bits):
-**   [55:52]  CTRL_OP (4-bit)
-**   [51:48]  COND    (4-bit)
-**   [47:16]  TARGET  (32-bit PC-relative signed offset)
-**   [15: 8]  ALU_OP  (8-bit, used when CTRL_OP=NOP)
-**   [ 7: 0]  ALU_ARGS (8-bit compressed args)
+**   [31: 0] TARGET  (32-bit PC-relative, or REG in [47:43] for Register-relative)
 */
 
 #include <strings.h>
 
 #include "vasm.h"
+#include "bundle.h"
 
 mnemonic mnemonics[] = {
 #include "opcodes.h"
@@ -45,7 +39,7 @@ mnemonic mnemonics[] = {
 const int mnemonic_cnt = sizeof(mnemonics) / sizeof(mnemonics[0]);
 
 const char *cpu_copyright =
-    "vasm Saffron ISA v0.3 cpu backend 1.0 (c) 2026";
+    "vasm Saffron cpu backend 2026.6.2 (c) 2026";
 const char *cpuname = "saffron";
 int bytespertaddr = 8;
 
@@ -53,17 +47,19 @@ int bytespertaddr = 8;
  * Register name tables
  * ------------------------------------------------------------------------- */
 
-/* Integer register ABI names (r0..r31) */
+/* Integer register ABI names (r0..r31) — Saffron calling convention:
+ * r0=zero, r1=ra, r2=sp, r3-r7=a0-a4, r8-r15=t0-t7, r16-r23=s0-s7,
+ * r24-r31=x24-x31 (reserved/scratch). */
 static const char *ireg_names[32] = {
-    "zero","ra","sp","fp","gp",
+    "zero","ra","sp",
     "a0","a1","a2","a3","a4",
-    "t0","t1","t2","t3","t4","t5",
-    "s0","s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11",
-    "x28","x29","x30","x31"
+    "t0","t1","t2","t3","t4","t5","t6","t7",
+    "s0","s1","s2","s3","s4","s5","s6","s7",
+    "x24","x25","x26","x27","x28","x29","x30","x31"
 };
 
 /* -------------------------------------------------------------------------
- * Helper: parse a register name at *p, advance *p, return reg# or -1
+ * Helper: parse an integer register name at *p, advance *p, return 0..31 or -1
  * Accepts:  r0..r31  or  ABI names (ra, sp, fp, a0..a4, t0..t5, s0..s11)
  * ------------------------------------------------------------------------- */
 static int parse_reg_name(char **p)
@@ -96,6 +92,30 @@ static int parse_reg_name(char **p)
                 !isalnum((unsigned char)s[len]) && s[len] != '_') {
                 *p = s + len;
                 return i;
+            }
+        }
+    }
+
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Helper: parse a float register name at *p, advance *p, return 0..31 or -1
+ * Accepts:  f0..f31  (no ABI aliases for float registers)
+ * ------------------------------------------------------------------------- */
+static int parse_freg_name(char **p)
+{
+    char *s = skip(*p);
+
+    if ((s[0] == 'f' || s[0] == 'F') && isdigit((unsigned char)s[1])) {
+        int n = 0;
+        char *q = s + 1;
+        while (isdigit((unsigned char)*q))
+            n = n * 10 + (*q++ - '0');
+        if (n >= 0 && n <= 31) {
+            if (!isalnum((unsigned char)*q) && *q != '_') {
+                *p = q;
+                return n;
             }
         }
     }
@@ -220,7 +240,24 @@ int parse_operand(char *p, int len, operand *op, int required)
         return PO_NOMATCH;
     }
 
-    /* --- Register --- */
+    /* --- Float Register (f0..f31) — must be checked before integer registers
+     *     to avoid 'f' prefix being consumed by a label parse path --- */
+    {
+        char *q = p;
+        int freg = parse_freg_name(&q);
+        if (freg >= 0) {
+            op->type  = OP_FREG;
+            op->reg   = freg;
+            op->reg2  = -1;
+            op->value = NULL;
+            p = q;
+            if (required == OP_FREG)
+                return PO_MATCH;
+            return PO_NOMATCH;
+        }
+    }
+
+    /* --- Integer Register (r0..r31 or ABI names) --- */
     {
         char *q = p;
         int reg = parse_reg_name(&q);
@@ -313,15 +350,16 @@ static uint64_t make_nop_slot(void)
  *   [27: 4] IMM24
  *   [ 3: 0] FLAGS (size in [1:0])
  * ------------------------------------------------------------------------- */
+/* rf_sel: RF_INT for integer ops, RF_FRD/RF_FMOVI_I2F/RF_F* for float ops */
 static uint64_t make_alu_slot(uint8_t opcode, int rd, int rs1, int rs2,
-                               int imm24, int flags)
+                               int rf_sel, int imm24, int flags)
 {
     uint64_t v = 0;
-    v |= ((uint64_t)(opcode & 0xFF)) << 48;
-    v |= ((uint64_t)(rd  & 0x1F))   << 43;
-    v |= ((uint64_t)(rs1 & 0x1F))   << 38;
-    v |= ((uint64_t)(rs2 & 0x1F))   << 33;
-    /* RF_SEL = 0 (integer) */
+    v |= ((uint64_t)(opcode & 0xFF))   << 48;
+    v |= ((uint64_t)(rd     & 0x1F))   << 43;
+    v |= ((uint64_t)(rs1    & 0x1F))   << 38;
+    v |= ((uint64_t)(rs2    & 0x1F))   << 33;
+    v |= ((uint64_t)(rf_sel & 0x1F))   << 28;
     v |= ((uint64_t)(imm24 & 0xFFFFFF)) << 4;
     v |= ((uint64_t)(flags & 0x0F));
     return v;
@@ -343,18 +381,32 @@ static uint64_t make_ctrl_slot(uint8_t ctrl_op, int reg, int32_t target)
     return v;
 }
 
+/* Predicate register to apply to the next solo (non-bundled) bundle header.
+ * Set by eval_instruction when processing a PRED annotation atom; cleared
+ * after the following real instruction consumes it. */
+static int g_current_pred = 0;
+
 /* -------------------------------------------------------------------------
- * instruction_size - always returns BUNDLE_SIZE (32 bytes)
+ * instruction_size
+ * PRED annotations and bundle members collapse to 0; heads are BUNDLE_SIZE.
  * ------------------------------------------------------------------------- */
 size_t instruction_size(instruction *ip, section *sec, taddr pc)
 {
+    if (mnemonics[ip->code].ext.flags & MF_PRED)
+        return 0;
+    if (saffron_is_member(ip))
+        return 0;
     return BUNDLE_SIZE;
 }
 
 /* -------------------------------------------------------------------------
- * eval_instruction - encode one instruction into a full 32-byte bundle
+ * eval_instruction_raw - encode one instruction into a full 32-byte bundle
+ * (bundle-unaware: places control/system ops in slot 0 using ctrl encoding;
+ * places ALU/memory ops in slot 0 using ALU encoding. Slot 0 is the only
+ * active slot; slots 1-3 are NOP. The bundler then redistributes ops across
+ * all four slots when packing.)
  * ------------------------------------------------------------------------- */
-dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
+dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
 {
     dblock *db = new_dblock();
     mnemonic *mn = &mnemonics[ip->code];
@@ -363,8 +415,10 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
     operand *op0 = ip->op[0];
     operand *op1 = ip->op[1];
     operand *op2 = ip->op[2];
+    operand *op3 = ip->op[3];
     int is_ctrl  = (mflags & MF_CTRL) != 0;
     int is_sys   = (mflags & MF_SYS)  != 0;
+    int is_freg  = (mflags & MF_FREG) != 0;
 
     /* Decode size qualifier */
     const char *qual = ip->qualifiers[0];
@@ -487,8 +541,28 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
             int rs1 = (op0 && op0->reg >= 0) ? op0->reg : 0;
             slot0 = make_ctrl_slot(opcode, rs1, 0);
         }
+        else if (opcode == 0x66) {
+            /* ICFLUSH — no operands; ctrl singleton */
+            slot0 = make_ctrl_slot(opcode, 0, 0);
+        }
+        else if (opcode == 0x6E) {
+            /* ICFLUSH rs1 — invalidate single I-cache line at address in rs1 */
+            int rs1 = (op0 && op0->reg >= 0) ? op0->reg : 0;
+            slot0 = make_ctrl_slot(opcode, rs1, 0);
+        }
+        else if (opcode == 0x6B || opcode == 0x6D) {
+            /* IRET / SYSRET — no operands */
+            slot0 = make_ctrl_slot(opcode, 0, 0);
+        }
+        else if (opcode == 0x6C) {
+            /* SYSCALL #num — syscall number in TARGET[23:0] */
+            taddr val = 0;
+            if (op0 && op0->value)
+                eval_expr(op0->value, &val, sec, pc);
+            slot0 = make_ctrl_slot(opcode, 0, (int32_t)(val & 0xFFFFFF));
+        }
         else {
-            /* Generic control — treat as NOP-ctrl with ALU_OP */
+            /* Generic control — treat as NOP-ctrl */
             slot0 = make_ctrl_slot(opcode, 0, 0);
         }
     }
@@ -497,6 +571,7 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
         slot_en |= 0x02;
 
         int rd  = 0, rs1 = 0, rs2 = 0, imm24 = 0;
+        int rf_sel = RF_INT;
         int flags = sz & 0x03;
 
         switch (opcode) {
@@ -572,7 +647,7 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
             rs1 = op1 ? op1->reg : 0;
             break;
 
-        /* LDI rd, #imm24        0x07 */
+        /* LDI rd, #imm24        0x07 — sign-extends imm24 into 64 bits */
         case 0x07: {
             taddr val = 0;
             rd = op0 ? op0->reg : 0;
@@ -646,6 +721,128 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
             rd  = 0;
             break;
 
+        /* LDIU rd, #imm24       0x09 — zero-extend */
+        /* LDIUH rd, #imm24      0x0A — upper 24 bits unsigned */
+        case 0x09:
+        case 0x0A: {
+            taddr val = 0;
+            rd = op0 ? op0->reg : 0;
+            if (op1 && op1->value) {
+                if (!eval_expr(op1->value, &val, sec, pc)) {
+                    symbol *base;
+                    if (find_base(op1->value, &base, sec, pc) == BASE_OK)
+                        add_extnreloc_masked(&db->relocs, base, val,
+                            REL_ABS, 0, 24, SLOT_BYTES + 3, (taddr)0xFFFFFF);
+                } else {
+                    imm24 = (int)(val & 0xFFFFFF);
+                }
+            }
+            break;
+        }
+
+        /* DCFLUSH [rs1], #len   0x67 — base addr in rs1, length in imm24 */
+        case 0x67: {
+            taddr val = 0;
+            rs1 = op0 ? op0->reg : 0;
+            if (op1 && op1->value) {
+                if (eval_expr(op1->value, &val, sec, pc))
+                    imm24 = (int)(val & 0xFFFFFF);
+            }
+            break;
+        }
+
+        /* TLBI rs1              0x68 — rs1=ASID (0=global flush) */
+        case 0x68:
+            rs1 = op0 ? op0->reg : 0;
+            break;
+
+        /* DMASTART rd,rs1,rs2,#len  0x69 — 4 operands */
+        case 0x69: {
+            taddr val = 0;
+            rd  = op0 ? op0->reg : 0;
+            rs1 = op1 ? op1->reg : 0;
+            rs2 = op2 ? op2->reg : 0;
+            if (op3 && op3->value) {
+                if (eval_expr(op3->value, &val, sec, pc))
+                    imm24 = (int)(val & 0xFFFFFF);
+            }
+            break;
+        }
+
+        /* DMAWAIT rd            0x6A */
+        case 0x6A:
+            rd = op0 ? op0->reg : 0;
+            break;
+
+        /* FLD frd, [rs1]        0x80 */
+        case 0x80:
+            rd  = op0 ? op0->reg : 0;  /* float dest */
+            rs1 = op1 ? op1->reg : 0;  /* integer base */
+            if (op1 && op1->value) {
+                taddr val = 0;
+                if (eval_expr(op1->value, &val, sec, pc)) {
+                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
+                    imm24 = (int)(val & 0xFFFFFF);
+                }
+            }
+            rf_sel = RF_FLD;
+            break;
+
+        /* FST [rs1], frs2       0x81 */
+        case 0x81:
+            rs1 = op0 ? op0->reg : 0;  /* integer base */
+            rs2 = op1 ? op1->reg : 0;  /* float source */
+            if (op0 && op0->value) {
+                taddr val = 0;
+                if (eval_expr(op0->value, &val, sec, pc)) {
+                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
+                    imm24 = (int)(val & 0xFFFFFF);
+                }
+            }
+            rf_sel = RF_FST;
+            break;
+
+        /* FMOVI frd, irs1  (0x82, OP_FREG dst) — int→float reinterpret */
+        /* FMOVI ird, frs1  (0x82, OP_REG  dst) — float→int reinterpret */
+        case 0x82:
+            rd  = op0 ? op0->reg : 0;
+            rs1 = op1 ? op1->reg : 0;
+            if (op0 && op0->type == OP_FREG)
+                rf_sel = RF_FMOVI_I2F;  /* int rs1 → float rd */
+            else
+                rf_sel = RF_FMOVI_F2I;  /* float rs1 → int rd */
+            break;
+
+        /* FADD/FSUB/FMUL/FDIV frd, frs1, frs2  0x83–0x86 */
+        case 0x83: case 0x84: case 0x85: case 0x86:
+            rd  = op0 ? op0->reg : 0;
+            rs1 = op1 ? op1->reg : 0;
+            rs2 = op2 ? op2->reg : 0;
+            rf_sel = RF_FRD;
+            break;
+
+        /* FCMP frs1, frs2       0x87 */
+        case 0x87:
+            rs1 = op0 ? op0->reg : 0;
+            rs2 = op1 ? op1->reg : 0;
+            rd  = 0;
+            rf_sel = RF_FRD;
+            break;
+
+        /* FCVTI frd, irs1       0x88 — int→float convert */
+        case 0x88:
+            rd  = op0 ? op0->reg : 0;
+            rs1 = op1 ? op1->reg : 0;
+            rf_sel = RF_FCVTI;
+            break;
+
+        /* FCVTF ird, frs1       0x89 — float→int convert */
+        case 0x89:
+            rd  = op0 ? op0->reg : 0;
+            rs1 = op1 ? op1->reg : 0;
+            rf_sel = RF_FCVTF;
+            break;
+
         default:
             /* Generic 3-operand ALU: rd, rs1, rs2  or  rd, rs1, #imm */
             if (op0) rd  = op0->reg >= 0 ? op0->reg : 0;
@@ -672,7 +869,7 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
             break;
         }
 
-        slot1 = make_alu_slot(opcode, rd, rs1, rs2, imm24, flags);
+        slot1 = make_alu_slot(opcode, rd, rs1, rs2, rf_sel, imm24, flags);
     }
 
     /* ------------------------------------------------------------------ */
@@ -688,14 +885,59 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
     write_slot(db->data + 14, slot2);
     write_slot(db->data + 21, slot3);
 
-    /* Bundle header: DEP=0, SLOT_EN, PRED=0, XFLAGS=0 */
-    uint32_t hdr = ((uint32_t)(slot_en & 0x0F)) << 12;
+    /* Bundle header: DEP=0, SLOT_EN, PRED=g_current_pred, XFLAGS=0 */
+    uint32_t hdr = ((uint32_t)(slot_en      & 0x0F) << 12)
+                 | ((uint32_t)(g_current_pred & 0x0F) <<  8);
+    g_current_pred = 0;   /* consumed — clear for next bundle */
     db->data[28] = (unsigned char)(hdr & 0xFF);
     db->data[29] = (unsigned char)((hdr >>  8) & 0xFF);
     db->data[30] = (unsigned char)((hdr >> 16) & 0xFF);
     db->data[31] = (unsigned char)((hdr >> 24) & 0xFF);
 
     return db;
+}
+
+/* -------------------------------------------------------------------------
+ * eval_instruction - public entry point for vasm's assemble() pass.
+ *
+ * Dispatches to the bundle encoder when 'ip' is a bundle head with members,
+ * returns an empty dblock for bundle members (they were folded into the head),
+ * and falls through to the raw encoder for solo instructions.
+ * ------------------------------------------------------------------------- */
+dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
+{
+    /* PRED annotation: record the predicate register for the next bundle. */
+    if (mnemonics[ip->code].ext.flags & MF_PRED) {
+        g_current_pred = (ip->op[0] && ip->op[0]->type == OP_REG)
+                         ? ip->op[0]->reg : 0;
+        dblock *db = new_dblock();
+        db->size   = 0;
+        db->data   = NULL;
+        db->relocs = NULL;
+        return db;
+    }
+
+    /* Bundle member: already encoded inside the head's bundle. */
+    if (saffron_is_member(ip)) {
+        dblock *db = new_dblock();
+        db->size   = 0;
+        db->data   = NULL;
+        db->relocs = NULL;
+        return db;
+    }
+
+    /* Bundle head with packed members: emit a multi-slot bundle.
+     * The pred_reg is already embedded in 'be' by the planner; clear the
+     * global so a stale value doesn't affect the next solo instruction. */
+    bundle_entry *be = saffron_find_bundle(ip);
+    if (be) {
+        g_current_pred = 0;
+        return saffron_encode_bundle(be, sec, pc);
+    }
+
+    /* Solo instruction (no bundling): eval_instruction_raw reads & clears
+     * g_current_pred when building the bundle header. */
+    return eval_instruction_raw(ip, sec, pc);
 }
 
 /* -------------------------------------------------------------------------

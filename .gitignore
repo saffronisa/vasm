@@ -3,3 +3,6 @@ vasmsaffron_oldstyle
 obj/
 build/
 .vscode/
+vasmsaffron_std
+a.out
+.remember/

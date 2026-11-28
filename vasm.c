@@ -9,6 +9,9 @@
 #include "osdep.h"
 #include "stabs.h"
 #include "dwarf.h"
+#ifdef VASM_CPU_SAFFRON
+#include "bundle.h"
+#endif
 
 #define _VER "vasm 2.0e"
 const char *copyright = _VER " (c) in 2002-2026 Volker Barthelmann";
@@ -282,6 +285,9 @@ static int resolve_section(section *sec)
       printf("resolve_section(%s) pass %d%s",sec->name,pass,
              pass<=fastphase?" (fast)\n":"\n");
     }
+#ifdef VASM_CPU_SAFFRON
+    saffron_plan_bundles(sec);
+#endif
     sec->pc=sec->org;
     for(p=sec->first;p;p=p->next){
       sec->pc=pcalign(p,sec->pc);
