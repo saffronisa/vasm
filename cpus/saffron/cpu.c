@@ -910,6 +910,10 @@ dblock *eval_instruction(instruction *ip, section *sec, taddr pc)
     if (mnemonics[ip->code].ext.flags & MF_PRED) {
         g_current_pred = (ip->op[0] && ip->op[0]->type == OP_REG)
                          ? ip->op[0]->reg : 0;
+        if (g_current_pred > 15) {          /* PRED field is 4 bits wide */
+            cpu_error(11);
+            g_current_pred = 0;
+        }
         dblock *db = new_dblock();
         db->size   = 0;
         db->data   = NULL;

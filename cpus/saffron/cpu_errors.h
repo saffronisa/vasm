@@ -9,3 +9,4 @@
   "register number out of range (0-31)",ERROR,     /* 8  */
   "invalid size qualifier (use .8/.16/.32/.64)",ERROR, /* 9 */
   "instruction requires a size qualifier",WARNING, /* 10 */
+  "predicate register must be r1-r15 (4-bit PRED field)",ERROR, /* 11 */

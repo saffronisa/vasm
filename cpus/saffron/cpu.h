@@ -84,8 +84,8 @@ enum {
 */
 #define RF_INT        0   /* all operands in integer RF (default) */
 #define RF_FRD        1   /* rd/rs1/rs2 all in float RF */
-#define RF_FMOVI_I2F  3   /* rd=float RF, rs1=integer RF (int→float reinterpret) */
-#define RF_FMOVI_F2I  2   /* rd=integer RF, rs1=float RF (float→int reinterpret) */
+#define RF_FMOVI_I2F  0   /* rd=float RF, rs1=integer RF (int→float reinterpret; docs/isa.md §4.9) */
+#define RF_FMOVI_F2I  1   /* rd=integer RF, rs1=float RF (float→int reinterpret) */
 #define RF_FCVTI      4   /* rd=float RF, rs1=integer RF (int→float convert) */
 #define RF_FCVTF      5   /* rd=integer RF, rs1=float RF (float→int convert) */
 #define RF_FLD        6   /* rd=float RF, rs1=integer RF (float load; base addr in int RF) */

@@ -83,58 +83,7 @@ static void get_writes(instruction *ip, int *out, int *n)
         out[(*n)++] = op0->reg;
 }
 
-static void get_reads(instruction *ip, int *out, int *n)
-{
-    *n = 0;
-    mnemonic *mn = &mnemonics[ip->code];
-    if (mn->ext.flags & (MF_CTRL | MF_SYS)) return;
 
-    operand *op0 = ip->op[0];
-    operand *op1 = ip->op[1];
-    operand *op2 = ip->op[2];
-
-    /* op[0] is a memory base address read in ST/LDS/LD variants */
-    if (op0 && (op0->type == OP_MEM || op0->type == OP_MEM_OFF ||
-                op0->type == OP_MEM_REG) && op0->reg > 0)
-        out[(*n)++] = op0->reg;
-
-    /* op[1] is rs1 */
-    if (op1 && op1->type == OP_REG && op1->reg > 0)
-        out[(*n)++] = op1->reg;
-    else if (op1 && (op1->type == OP_MEM || op1->type == OP_MEM_OFF) &&
-             op1->reg > 0)
-        out[(*n)++] = op1->reg;
-
-    /* op[2] is rs2 when it's a register operand */
-    if (op2 && op2->type == OP_REG && op2->reg > 0)
-        out[(*n)++] = op2->reg;
-}
-
-/* Returns 1 if packing instructions A and B into the same bundle would
-   cause a RAW or WAW hazard on any integer register. */
-static int has_hazard(instruction *a, instruction *b)
-{
-    int wa[4], ra[8], wb[4], rb[8];
-    int nwa, nra, nwb, nrb;
-
-    get_writes(a, wa, &nwa);
-    get_reads(a,  ra, &nra);
-    get_writes(b, wb, &nwb);
-    get_reads(b,  rb, &nrb);
-
-    /* RAW: a writes register that b reads */
-    for (int i = 0; i < nwa; i++)
-        for (int j = 0; j < nrb; j++)
-            if (wa[i] == rb[j]) return 1;
-
-    /* WAW: both write the same register */
-    for (int i = 0; i < nwa; i++)
-        for (int j = 0; j < nwb; j++)
-            if (wa[i] == wb[j]) return 1;
-
-    /* WAR (a reads, b writes) is safe in VLIW simultaneous execution */
-    return 0;
-}
 
 /* -------------------------------------------------------------------------
  * Bundleability filter
@@ -210,11 +159,15 @@ void saffron_plan_bundles(section *sec)
         if (ip->code < 0)
             continue;   /* invalid / placeholder */
 
-        /* PRED pseudo-instruction: note the predicate register and keep going.
-         * Does not break the current bundle group or force a new boundary. */
+        /* PRED pseudo-instruction: the predicate covers a whole bundle, so the
+         * next instruction must start a fresh bundle (it must not join the open
+         * one as an unpredicated member) and that bundle is closed after it
+         * (see below), so later instructions are not silently predicated. */
         if (mnemonics[ip->code].ext.flags & MF_PRED) {
             pending_pred = (ip->op[0] && ip->op[0]->type == OP_REG)
                            ? ip->op[0]->reg : 0;
+            cur = NULL;
+            after_label = 1;
             continue;
         }
 
@@ -228,9 +181,14 @@ void saffron_plan_bundles(section *sec)
 
         if (after_label || cur == NULL || cur->n_members >= 2) {
             /* Start a new bundle: this instruction is the head (slot 1). */
+            int predicated = (pending_pred != 0);
             cur = new_bundle_entry(ip, pending_pred);
             pending_pred = 0;
             after_label = 0;
+            if (predicated) {           /* close: pred applies to this insn only */
+                cur = NULL;
+                after_label = 1;
+            }
         } else {
             /* Try to add to the current bundle — check hazards with all
                instructions already assigned (head + existing members).
@@ -238,21 +196,9 @@ void saffron_plan_bundles(section *sec)
                head occupies slot 1 (runs first); members[m] occupy slots 1..3. */
             int conflict = 0;
 
-            /* Head (slot 0, runs last) vs new instruction (will be a member,
-               runs before head):
-               - head writes R, new reads R → TRUE hazard (new runs first, sees old R)
-               - new writes R, head reads R → safe (head runs after, sees new R)
-               - WAW → hazard
-               has_hazard(head, new) catches both RAW(head→new) and WAW correctly. */
-            //if (has_hazard(cur->head, ip))
-                //conflict = 1;
-
-            /* Existing member[m] (slot m+1) vs new instruction (slot n_members+1).
-               Member[m] runs before the new instruction in execution order.
-               - member writes R, new reads R → forward dep (safe via dep bits, allow)
-               - new writes R, member reads R → WAR in execution order (safe, allow)
-               - WAW → hazard (both write same reg)
-               Only block WAW here; forward RAW is handled by dep bits. */
+            /* Slots execute in order (slot 1 → 2 → 3) and see earlier results,
+               so RAW/WAR are safe.  Packing policy (not an ISA rule): don't
+               pack two members that write the same register. */
             for (int m = 0; m < cur->n_members && !conflict; m++) {
                 int wa[4], wb[4]; int nwa = 0, nwb = 0;
                 get_writes(cur->members[m], wa, &nwa);
@@ -307,9 +253,7 @@ int saffron_is_member(instruction *ip)
  *   slot 2 = members[0]
  *   slot 3 = members[1]               (executes LAST in hardware: after slots 1&2)
  *
- * Dependency bits (dep_raw in header bits [31:16]) are computed for forward
- * RAW dependencies among the member slots (1→2, 1→3, 2→3) so the emulator
- * can apply result forwarding via its apply_fwd mechanism.
+ * Header bits [31:16] and [7:4] are reserved and emitted as zero.
  * ------------------------------------------------------------------------- */
 
 /* Forward declaration — implemented in cpu.c */
@@ -325,15 +269,6 @@ static void write_nop_slot(unsigned char *buf)
     }
 }
 
-/* dep_raw bit index for dep[s][m] (slot s depends on slot m).
-   Matches the dep_order[] table in cpu.cc fetch_and_decode.
-   -1 = self-dependency (invalid). */
-static const int8_t dep_bit[4][4] = {
-    /* dep[0][*] */ { -1,  4,  5,  6 },
-    /* dep[1][*] */ {  7, -1,  8,  9 },
-    /* dep[2][*] */ { 10, 11, -1, 12 },
-    /* dep[3][*] */ { 13, 14, 15, -1 },
-};
 
 dblock *saffron_encode_bundle(bundle_entry *be, section *sec, taddr pc)
 {
@@ -379,31 +314,8 @@ dblock *saffron_encode_bundle(bundle_entry *be, section *sec, taddr pc)
         myfree(raw);
     }
 
-    /* Compute dep bits for forward RAW deps among member slots (1, 2, 3).
-       Execution order: slot1 → slot2 → slot3 → slot0.
-       For each pair (s_slot > m_slot, both in 1..3): if slot m_slot writes
-       a register that slot s_slot reads, set dep[s_slot][m_slot].
-       dep[0][*] forwarding is not applied by the emulator (apply_fwd(0)
-       checks m < 0 only), so we skip slot-0 deps here. */
-    uint16_t dep_raw = 0;
-    /* all[1..n-1] are the members in slot order 1..n-1 */
-    for (int si = 2; si < n; si++) {          /* s_slot = si (2 or 3) */
-        for (int mi = 1; mi < si; mi++) {     /* m_slot = mi (1..si-1) */
-            int wm[4], rs[8]; int nwm = 0, nrs = 0;
-            get_writes(all[mi], wm, &nwm);
-            get_reads (all[si], rs, &nrs);
-            for (int i = 0; i < nwm; i++)
-                for (int j = 0; j < nrs; j++)
-                    if (wm[i] == rs[j]) {
-                        int bit = dep_bit[si][mi];
-                        if (bit >= 0) dep_raw |= (uint16_t)(1u << bit);
-                    }
-        }
-    }
-
-    /* Bundle header: DEP[31:16] | SLOT_EN[15:12] | PRED[11:8] | XFLAGS[7:0] */
-    uint32_t hdr = ((uint32_t)dep_raw           << 16)
-                 | ((uint32_t)(slot_en  & 0x0F) << 12)
+    /* Bundle header: rsvd[31:16]=0 | SLOT_EN[15:12] | PRED[11:8] | rsvd[7:4]=0 | XFLAGS[3:0] */
+    uint32_t hdr = ((uint32_t)(slot_en  & 0x0F) << 12)
                  | ((uint32_t)(be->pred_reg & 0x0F) << 8);
     result->data[28] = (unsigned char)( hdr        & 0xFF);
     result->data[29] = (unsigned char)((hdr >>  8) & 0xFF);
