@@ -47,20 +47,20 @@ int bytespertaddr = 8;
  * Register name tables
  * ------------------------------------------------------------------------- */
 
-/* Integer register ABI names (r0..r31) — Saffron calling convention:
- * r0=zero, r1=ra, r2=sp, r3-r7=a0-a4, r8-r15=t0-t7, r16-r23=s0-s7,
- * r24-r31=x24-x31 (reserved/scratch). */
+/* Integer register ABI names (r0..r31) — Saffron ABI, docs/abi.md:
+ * r0=zero, r1=ra, r2=sp, r3-r10=a0-a7, r11-r17=t0-t6, r18-r29=s0-s11
+ * (s0 doubles as fp), r30=tp, r31=at (assembler/linker temporary). */
 static const char *ireg_names[32] = {
     "zero","ra","sp",
-    "a0","a1","a2","a3","a4",
-    "t0","t1","t2","t3","t4","t5","t6","t7",
-    "s0","s1","s2","s3","s4","s5","s6","s7",
-    "x24","x25","x26","x27","x28","x29","x30","x31"
+    "a0","a1","a2","a3","a4","a5","a6","a7",
+    "t0","t1","t2","t3","t4","t5","t6",
+    "s0","s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11",
+    "tp","at"
 };
 
 /* -------------------------------------------------------------------------
  * Helper: parse an integer register name at *p, advance *p, return 0..31 or -1
- * Accepts:  r0..r31  or  ABI names (ra, sp, fp, a0..a4, t0..t5, s0..s11)
+ * Accepts:  r0..r31, ABI names from ireg_names[], or fp (= s0 = r18)
  * ------------------------------------------------------------------------- */
 static int parse_reg_name(char **p)
 {
@@ -81,6 +81,12 @@ static int parse_reg_name(char **p)
                 return reg;
             }
         }
+    }
+
+    /* fp is an alias for s0 (r18) */
+    if (strncasecmp(s, "fp", 2) == 0 && !isalnum((unsigned char)s[2]) && s[2] != '_') {
+        *p = s + 2;
+        return 18;
     }
 
     /* ABI names */
@@ -400,6 +406,37 @@ size_t instruction_size(instruction *ip, section *sec, taddr pc)
 }
 
 /* -------------------------------------------------------------------------
+ * imm24_field - evaluate an imm24 operand.
+ * Resolved: range-check (signed fields) and return the 24-bit field.
+ * Unresolved: emit a relocation on the imm24 field of the ALU slot and return
+ * 0.  The raw encoder always builds ALU ops in slot 1 (bundle bytes 7..13);
+ * imm24 is slot bits [27:4], i.e. bundle byte 7, bit 4 (little-endian bit
+ * numbering, see vasm interface docs).  The bundler never packs instructions
+ * with unresolved operands, so the relocation stays valid.
+ * ------------------------------------------------------------------------- */
+#define IMM24_BYTEOFF  SLOT_BYTES   /* slot 1 starts at bundle byte 7 */
+#define IMM24_BITOFF   4
+
+static int imm24_field(expr *e, dblock *db, section *sec, taddr pc,
+                       int range_check)
+{
+    taddr val = 0;
+    symbol *base;
+
+    if (eval_expr(e, &val, sec, pc)) {
+        if (range_check && (val < -(1<<23) || val >= (1<<23)))
+            cpu_error(5);
+        return (int)(val & 0xFFFFFF);
+    }
+    if (find_base(e, &base, sec, pc) == BASE_OK)
+        add_extnreloc_masked(&db->relocs, base, val, REL_ABS,
+                             IMM24_BITOFF, 24, IMM24_BYTEOFF, (taddr)0xFFFFFF);
+    else
+        cpu_error(12);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
  * eval_instruction_raw - encode one instruction into a full 32-byte bundle
  * (bundle-unaware: places control/system ops in slot 0 using ctrl encoding;
  * places ALU/memory ops in slot 0 using ALU encoding. Slot 0 is the only
@@ -457,9 +494,13 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         else if (opcode == 0x62) {
             /* TRAP #imm — imm in lower bits of TARGET */
             taddr val = 0;
-            if (op0 && op0->value)
-                eval_expr(op0->value, &val, sec, pc);
-            slot0 = make_ctrl_slot(opcode, 0, (int32_t)val);
+            if (op0 && op0->value) {
+                if (!eval_expr(op0->value, &val, sec, pc))
+                    cpu_error(12);
+                else if (val < 0 || val > 0xFF)
+                    cpu_error(13);          /* CPU keeps target[7:0] only */
+            }
+            slot0 = make_ctrl_slot(opcode, 0, (int32_t)(val & 0xFF));
         }
         else if (opcode == 0x4F) {
             /* RET */
@@ -557,8 +598,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         else if (opcode == 0x6C) {
             /* SYSCALL #num — syscall number in TARGET[23:0] */
             taddr val = 0;
-            if (op0 && op0->value)
-                eval_expr(op0->value, &val, sec, pc);
+            if (op0 && op0->value && !eval_expr(op0->value, &val, sec, pc))
+                cpu_error(12);
             slot0 = make_ctrl_slot(opcode, 0, (int32_t)(val & 0xFFFFFF));
         }
         else {
@@ -587,17 +628,7 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             rd  = op0 ? op0->reg : 0;
             rs1 = op1 ? op1->reg : 0;
             if (op1 && op1->value) {
-                taddr val = 0;
-                if (!eval_expr(op1->value, &val, sec, pc)) {
-                    symbol *base;
-                    if (find_base(op1->value, &base, sec, pc) == BASE_OK)
-                        add_extnreloc_masked(&db->relocs, base, val,
-                            REL_ABS, 0, 24, SLOT_BYTES + 3, (taddr)0xFFFFFF);
-                } else {
-                    if (val < -(1<<23) || val >= (1<<23))
-                        cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
+                imm24 = imm24_field(op1->value, db, sec, pc, 1);
             }
             break;
 
@@ -611,13 +642,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         case 0x03:
             rd  = op0 ? op0->reg : 0;
             rs1 = op1 ? op1->reg : 0;
-            if (op1 && op1->value) {
-                taddr val = 0;
-                if (eval_expr(op1->value, &val, sec, pc)) {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
-            }
+            if (op1 && op1->value)
+                imm24 = imm24_field(op1->value, db, sec, pc, 1);
             break;
 
         /* ST [rs1], rs2         0x04 */
@@ -632,13 +658,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             rs1 = op0 ? op0->reg : 0;
             rs2 = op1 ? op1->reg : 0;
             rd  = 0;
-            if (op0 && op0->value) {
-                taddr val = 0;
-                if (eval_expr(op0->value, &val, sec, pc)) {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
-            }
+            if (op0 && op0->value)
+                imm24 = imm24_field(op0->value, db, sec, pc, 1);
             break;
 
         /* MOV rd, rs1           0x06 */
@@ -652,15 +673,7 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             taddr val = 0;
             rd = op0 ? op0->reg : 0;
             if (op1 && op1->value) {
-                if (!eval_expr(op1->value, &val, sec, pc)) {
-                    symbol *base;
-                    if (find_base(op1->value, &base, sec, pc) == BASE_OK)
-                        add_extnreloc_masked(&db->relocs, base, val,
-                            REL_ABS, 0, 24, SLOT_BYTES + 3, (taddr)0xFFFFFF);
-                } else {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
+                imm24 = imm24_field(op1->value, db, sec, pc, 1);
             }
             break;
         }
@@ -669,12 +682,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         case 0x08: {
             taddr val = 0;
             rd = op0 ? op0->reg : 0;
-            if (op1 && op1->value) {
-                if (eval_expr(op1->value, &val, sec, pc)) {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
-            }
+            if (op1 && op1->value)
+                imm24 = imm24_field(op1->value, db, sec, pc, 1);
             break;
         }
 
@@ -690,12 +699,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             taddr val = 0;
             rs1 = op0 ? op0->reg : 0;
             rd  = 0;
-            if (op1 && op1->value) {
-                if (eval_expr(op1->value, &val, sec, pc)) {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
-            }
+            if (op1 && op1->value)
+                imm24 = imm24_field(op1->value, db, sec, pc, 1);
             break;
         }
 
@@ -728,14 +733,7 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             taddr val = 0;
             rd = op0 ? op0->reg : 0;
             if (op1 && op1->value) {
-                if (!eval_expr(op1->value, &val, sec, pc)) {
-                    symbol *base;
-                    if (find_base(op1->value, &base, sec, pc) == BASE_OK)
-                        add_extnreloc_masked(&db->relocs, base, val,
-                            REL_ABS, 0, 24, SLOT_BYTES + 3, (taddr)0xFFFFFF);
-                } else {
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
+                imm24 = imm24_field(op1->value, db, sec, pc, 0);
             }
             break;
         }
@@ -744,10 +742,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         case 0x67: {
             taddr val = 0;
             rs1 = op0 ? op0->reg : 0;
-            if (op1 && op1->value) {
-                if (eval_expr(op1->value, &val, sec, pc))
-                    imm24 = (int)(val & 0xFFFFFF);
-            }
+            if (op1 && op1->value)
+                imm24 = imm24_field(op1->value, db, sec, pc, 0);
             break;
         }
 
@@ -762,10 +758,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             rd  = op0 ? op0->reg : 0;
             rs1 = op1 ? op1->reg : 0;
             rs2 = op2 ? op2->reg : 0;
-            if (op3 && op3->value) {
-                if (eval_expr(op3->value, &val, sec, pc))
-                    imm24 = (int)(val & 0xFFFFFF);
-            }
+            if (op3 && op3->value)
+                imm24 = imm24_field(op3->value, db, sec, pc, 0);
             break;
         }
 
@@ -778,13 +772,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         case 0x80:
             rd  = op0 ? op0->reg : 0;  /* float dest */
             rs1 = op1 ? op1->reg : 0;  /* integer base */
-            if (op1 && op1->value) {
-                taddr val = 0;
-                if (eval_expr(op1->value, &val, sec, pc)) {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
-            }
+            if (op1 && op1->value)
+                imm24 = imm24_field(op1->value, db, sec, pc, 1);
             rf_sel = RF_FLD;
             break;
 
@@ -792,13 +781,8 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
         case 0x81:
             rs1 = op0 ? op0->reg : 0;  /* integer base */
             rs2 = op1 ? op1->reg : 0;  /* float source */
-            if (op0 && op0->value) {
-                taddr val = 0;
-                if (eval_expr(op0->value, &val, sec, pc)) {
-                    if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                    imm24 = (int)(val & 0xFFFFFF);
-                }
-            }
+            if (op0 && op0->value)
+                imm24 = imm24_field(op0->value, db, sec, pc, 1);
             rf_sel = RF_FST;
             break;
 
@@ -851,16 +835,7 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
                 if (op2->type == OP_IMM) {
                     taddr val = 0;
                     if (op2->value) {
-                        if (!eval_expr(op2->value, &val, sec, pc)) {
-                            symbol *base;
-                            if (find_base(op2->value, &base, sec, pc) == BASE_OK)
-                                add_extnreloc_masked(&db->relocs, base, val,
-                                    REL_ABS, 0, 24, SLOT_BYTES + 3,
-                                    (taddr)0xFFFFFF);
-                        } else {
-                            if (val < -(1<<23) || val >= (1<<23)) cpu_error(5);
-                            imm24 = (int)(val & 0xFFFFFF);
-                        }
+                        imm24 = imm24_field(op2->value, db, sec, pc, 1);
                     }
                 } else {
                     rs2 = op2->reg >= 0 ? op2->reg : 0;

@@ -1,6 +1,6 @@
 /*
 ** cpu.h saffron cpu-description header-file
-** Saffron ISA 2026.6.1 - VLIW 256-bit bundle architecture
+** Saffron ISA 2026.6.2 - VLIW 256-bit bundle architecture
 ** 4 x 56-bit execution slots + 32-bit bundle header
 */
 

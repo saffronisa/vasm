@@ -9,7 +9,7 @@
 **   Load:      LD.sz    rd, [rs1]          or  LD.sz  rd, [rs1 + off]
 **   Store:     ST.sz    [rs1], rs2         or  ST.sz  [rs1 + off], rs2
 **   MOV:       MOV      rd, rs1
-**   LDI:       LDI      rd, #imm24         — zero-extend into [63:0]
+**   LDI:       LDI      rd, #imm24         — sign-extend imm24 into [63:0]
 **   LDIH:      LDIH     rd, #imm24         — rd[47:24]=imm, sign-extend bit47→[63:48]
 **   LDIU:      LDIU     rd, #imm24         — zero-extend into [63:0] (unsigned)
 **   LDIUH:     LDIUH    rd, #imm24         — rd[47:24]=imm, rd[63:48] unchanged (unsigned)
@@ -251,10 +251,10 @@
 /* ICFLUSH rs1          opcode 0x6E — 2026.6.2: invalidate single I-cache line at [rs1] */
   "icflush", {OP_REG, 0, 0, 0},                   {0x6E, MF_SYS|MF_NOSIZE},
 
-/* DCFLUSH [rs1], #len  opcode 0x67 — flush data cache (NOP until D-cache added) */
+/* DCFLUSH [rs1], #len  opcode 0x67 — clean D-cache lines in [rs1, rs1+len); len 0 = whole cache */
   "dcflush", {OP_MEM, OP_IMM, 0, 0},              {0x67, MF_NOSIZE},
 
-/* TLBI rs1             opcode 0x68 — TLB invalidate; rs1=ASID (0=global flush) */
+/* TLBI rs1             opcode 0x68 — TLB invalidate ASID in rs1; rs1 field r0 = flush all */
   "tlbi",    {OP_REG, 0, 0, 0},                   {0x68, MF_NOSIZE},
 
 /* DMASTART rd,rs1,rs2,#len  opcode 0x69 — start DMA: rd=channel, rs1=src PA, rs2=dst PA */

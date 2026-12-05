@@ -10,3 +10,5 @@
   "invalid size qualifier (use .8/.16/.32/.64)",ERROR, /* 9 */
   "instruction requires a size qualifier",WARNING, /* 10 */
   "predicate register must be r1-r15 (4-bit PRED field)",ERROR, /* 11 */
+  "expression cannot be encoded or relocated",ERROR, /* 12 */
+  "TRAP vector out of range (0-255)",ERROR,        /* 13 */
