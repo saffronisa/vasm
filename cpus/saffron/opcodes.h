@@ -24,6 +24,7 @@
 **   POP:       POP      rd
 **   NOP/HLT/TRAP/FENCE/RFLAGS/WFLAGS
 **   ICFLUSH/DCFLUSH/TLBI/DMASTART/DMAWAIT
+**   RSR/WSR (2026.12.0)
 **   IRET/SYSCALL/SYSRET
 **   FLD/FST/FMOVI/FADD/FSUB/FMUL/FDIV/FCMP/FCVTI/FCVTF
 */
@@ -262,6 +263,14 @@
 
 /* DMAWAIT rd           opcode 0x6A — block until DMA channel rd idle; ZF=1 on done */
   "dmawait", {OP_REG, 0, 0, 0},                   {0x6A, MF_NOSIZE},
+
+/* --- System registers (2026.12.0, privileged) --- */
+
+/* RSR rd, #sr          opcode 0x74 — rd = system register sr (imm24) */
+  "rsr",     {OP_REG, OP_IMM, 0, 0},              {0x74, MF_NOSIZE},
+
+/* WSR #sr, rs1         opcode 0x75 — system register sr (imm24) = rs1 */
+  "wsr",     {OP_IMM, OP_REG, 0, 0},              {0x75, MF_NOSIZE},
 
 /* --- System Returns (2026.6.1) --- */
 

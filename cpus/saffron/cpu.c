@@ -768,6 +768,20 @@ dblock *eval_instruction_raw(instruction *ip, section *sec, taddr pc)
             rd = op0 ? op0->reg : 0;
             break;
 
+        /* RSR rd, #sr           0x74 (2026.12.0) — SR number in imm24 */
+        case 0x74:
+            rd = op0 ? op0->reg : 0;
+            if (op1 && op1->value)
+                imm24 = imm24_field(op1->value, db, sec, pc, 0);
+            break;
+
+        /* WSR #sr, rs1          0x75 (2026.12.0) — SR number in imm24 */
+        case 0x75:
+            rs1 = op1 ? op1->reg : 0;
+            if (op0 && op0->value)
+                imm24 = imm24_field(op0->value, db, sec, pc, 0);
+            break;
+
         /* FLD frd, [rs1]        0x80 */
         case 0x80:
             rd  = op0 ? op0->reg : 0;  /* float dest */
